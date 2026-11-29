@@ -266,3 +266,7 @@ examples/pi-coding-agent-extension/shared/
 
 # Local runtime state: vector database built by the running server.
 data/
+/data/
+# `data` is a symlink to a runtime vector database outside the repository; a trailing
+# slash would not match it, because git treats a symlink as a file.
+data
