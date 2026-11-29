@@ -164,7 +164,12 @@ class _SafeLogRecordFilter(logging.Filter):
             message = "log message formatting failed"
             record.msg, record.args = message, ()
         if record.name == "uvicorn.error" and "Traceback (most recent call last)" in message:
-            message = "asgi runtime failed"
+            # Keep the failure diagnosable: the terse code stays the message, but the
+            # exception line and a bounded tail of the traceback are preserved so a
+            # failed startup can be root-caused from the log alone.
+            detail = message.strip().splitlines()
+            record.error_details = "\n".join(detail[-12:])[:2048]
+            message = "asgi runtime failed: " + (detail[-1].strip()[:400] if detail else "")
             record.msg, record.args = message, ()
             record.error_code = "ASGI_RUNTIME_FAILED"
         encoded = message.encode("utf-8")
