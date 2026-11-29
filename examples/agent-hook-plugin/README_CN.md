@@ -16,6 +16,7 @@ curl -fsSL https://openviking.ai/install | bash
 - **提交 prompt** — 搜索与 prompt 相关的记忆和 skill 并注入，按事件 id 与 500ms 窗口去重。
 - **工具调用前** — 拦截本地文件工具对 `viking://` 虚拟路径的访问，引导回 OpenViking MCP 工具。在 TRAE 和 Qoder CLI 上，带 `viking://` URI 的 shell 命令照常执行，并附加一条指向同一组工具的提示。
 - **Stop** — 捕获完成的回合并按宿主策略提交 OpenViking 会话。Kimi 还使用 PreCompact、SessionEnd 与同步 Interrupt 信号。
+- **压缩之后** — 追加一段简短的 `<openviking-context source="session-history">` 说明，给出会话的 OpenViking id，以及如何用服务端的 `session_history` MCP 工具查回确切细节。Qoder 在压缩或恢复后的 SessionStart 中返回，TRAE 在 PostCompact 中返回；Cursor、CodeBuddy 和 Kimi Code 在 PreCompact 记下压缩（CodeBuddy 也在压缩后的 SessionStart 记下，CodeBuddy 和 Kimi Code 也记下恢复），在下一次 prompt 时注入。恢复只给还没收到过说明的会话注入，因为恢复后的 transcript 里仍有之前那段说明。ZCode 没有压缩信号，Antigravity 没有 OpenViking MCP 服务，两者都不注入。模型没传 `session` 时，Cursor 的 `preToolUse` 与 Qoder 的 `PreToolUse` hook 会改写调用补上它，CodeBuddy 和 TRAE 由 MCP 代理从调用的 `_meta` 补上；Kimi Code 和 TRAE 的说明会要求模型自己传。设置 `OPENVIKING_SESSION_HISTORY_POINTER=0` 或 `sessionHistoryPointer: false` 关闭这段说明。
 
 ## 目录结构
 
@@ -31,7 +32,7 @@ curl -fsSL https://openviking.ai/install | bash
 
 ## 各宿主差异
 
-- **Cursor** — 七个事件。`afterMCPExecution` 将 OpenViking 工具结果追加到本地 JSONL 日志，Stop 时与文本 transcript 一起上报；文本去重与工具上传位置分别管理，成功后推进捕获位置，失败由原记录重试。`capturedSinceCommit` 达到阈值才 commit，压缩前在消息完整上报后 commit。会话前缀 `cu-`。见 [Cursor 接入文档](../../docs/zh/agent-integrations/12-cursor.md)。
+- **Cursor** — 八个事件。`afterMCPExecution` 将 OpenViking 工具结果追加到本地 JSONL 日志，Stop 时与文本 transcript 一起上报；文本去重与工具上传位置分别管理，成功后推进捕获位置，失败由原记录重试。`capturedSinceCommit` 达到阈值才 commit，压缩前在消息完整上报后 commit。会话前缀 `cu-`。见 [Cursor 接入文档](../../docs/zh/agent-integrations/12-cursor.md)。
 - **TRAE / TRAE CN** — 采集直接读 Stop 事件的 `prompt`、`text_content`、`last_assistant_message`，不解析 transcript；每次带内容的 Stop 都 commit。安装脚本把五个 skill（`openviking-memory`、`openviking-skills`、`ov-experience-memory`、`openviking-rule-search`、`ov-memory-doctor`）复制到 `~/.trae/skills` 或 `~/.trae-cn/skills`，用户改过的 skill 或同名的非托管目录在升级和卸载时保留；TraeCode CLI 也读取 `~/.trae/skills`，同时装了它的插件时，CLI 会把每个 skill 列两次。会话前缀 `tr-` 与 `trcn-`。见 [TRAE 接入文档](../../docs/zh/agent-integrations/13-trae.md)。
 - **Kimi Code** — `wire.jsonl` 是权威 transcript；UserPromptSubmit 输出原始上下文文本。Stop、PreCompact、SessionEnd 可后台写入，Interrupt 保持同步并共享 2 秒的 OpenViking 请求预算。安装脚本生成自包含原生插件，不修改旧的 `config.toml` 或 `mcp.json`，并在插件的 `skills/` 下附带五个 skill，由 `kimi.plugin.json` 声明。会话前缀 `kc-`。
 - **Antigravity** — 桌面 app 与 `agy` CLI 读取 `~/.gemini/config/plugins/` 下的同一个插件。Antigravity 在每次模型调用前都运行 PreInvocation，所以只在一轮的第一次调用（`invocationNum` 为 0）召回，上下文以 `injectSteps` 系统消息返回。Stop 不携带文本：捕获在后台进程中读取 `transcriptPath` 里上次之后已完成的步骤，然后 commit。PreToolUse 拒绝位置参数（名称以 `Path`、`File` 或 `Directory` 结尾）为 `viking://` URI 的文件工具，`run_command` 不检查。插件目录里还有五个 skill（每个都可以用 `/<name>` 调用），以及注册共享 MCP 代理的 `mcp_config.json`；`~/.gemini/config/mcp_config.json` 已定义 `openviking` 服务时，安装脚本不写这个文件。会话前缀为 `ag-`。用 `--harness antigravity` 安装，脚本会写入这个插件目录，不是它写入的同名目录会保留；见[社区插件文档](../../docs/zh/agent-integrations/08-community-plugins.md#antigravity-记忆集成)。
