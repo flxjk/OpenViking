@@ -263,3 +263,6 @@ examples/magpie-memory-plugin/shared/
 examples/pi-coding-agent-extension/shared/
 /.local/
 /benchmark/ark4-0/
+
+# Local runtime state: vector database built by the running server.
+data/

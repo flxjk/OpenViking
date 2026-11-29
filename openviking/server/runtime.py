@@ -118,7 +118,7 @@ class ServerRuntime:
         from openviking.observability.reporting import start_reporting, stop_reporting
 
         stack.push_async_callback(stop_reporting)
-        app.state.event_reporter = await start_reporting(config.observability.reporting)
+        app.state.event_reporter = await start_reporting(config.observability)
         oauth_store = getattr(app.state, "oauth_store", None)
         if oauth_store is not None:
             stack.push_async_callback(oauth_store.close)
