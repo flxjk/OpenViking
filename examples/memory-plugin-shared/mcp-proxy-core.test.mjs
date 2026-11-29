@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 
 import { createOpenVikingMcpProxy } from "./lib/mcp-proxy-core.mjs";
@@ -52,17 +52,34 @@ function makeProxy({
   localToolProvider,
   readConfig,
   defaultHistorySession,
+  stdin,
+  stderr,
+  exitImpl,
+  connectTimeoutMs,
+  closeSettleMs,
 } = {}) {
   const out = [];
+  const diagnostics = [];
   const stdout = new Writable({
     write(chunk, _encoding, callback) {
       out.push(chunk.toString("utf-8"));
       callback();
     },
   });
+  const stderrStream = stderr || new Writable({
+    write(chunk, _encoding, callback) {
+      diagnostics.push(chunk.toString("utf-8"));
+      callback();
+    },
+  });
   const proxy = createOpenVikingMcpProxy({
     stdout,
+    stdin,
+    stderr: stderrStream,
     fetchImpl,
+    exitImpl,
+    connectTimeoutMs,
+    closeSettleMs,
     readConfig: readConfig || (() => ({
       mcpUrl: url,
       apiKey: "test-key",
@@ -86,11 +103,20 @@ function makeProxy({
   return {
     proxy,
     out,
+    diagnostics: () => diagnostics.join(""),
     async messages() {
       await new Promise((resolve) => setImmediate(resolve));
       return out.join("").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
     },
   };
+}
+
+async function waitFor(predicate, budgetMs) {
+  const deadline = Date.now() + budgetMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(`condition not met within ${budgetMs}ms`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 for (const [label, lineEnding] of [["CRLF", "\r\n"], ["LF", "\n"], ["CR", "\r"]]) {
@@ -550,4 +576,104 @@ test("session stays empty when the harness cannot tell the current session", asy
   assert.deepEqual(await forwardedHistoryCalls([call], () => ""), [call]);
   assert.deepEqual(await forwardedHistoryCalls([call], () => { throw new Error("no binding"); }), [call]);
   assert.deepEqual(await forwardedHistoryCalls([call], undefined), [call]);
+});
+
+test("answers requests already written when stdin closes in the same tick", async () => {
+  let exitCode = null;
+  await withServer((_req, res, entry) => {
+    if (entry.method === "DELETE") {
+      res.writeHead(204);
+      res.end("");
+      return;
+    }
+    if (entry.body.method === "notifications/initialized") {
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end("");
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": "application/json",
+      ...(entry.body.method === "initialize" ? { "mcp-session-id": "sid-eof" } : {}),
+    });
+    if (entry.body.method === "tools/list") {
+      res.end(JSON.stringify(jsonRpc(entry.body.id, { tools: [{ name: "health" }] })));
+      return;
+    }
+    if (entry.body.method === "tools/call") {
+      res.end(JSON.stringify(jsonRpc(entry.body.id, { content: [{ type: "text", text: '{"ok":true}' }] })));
+      return;
+    }
+    res.end(JSON.stringify(jsonRpc(entry.body.id, {})));
+  }, async ({ url }) => {
+    const stdin = new PassThrough();
+    const { proxy, messages, diagnostics } = makeProxy({
+      url,
+      stdin,
+      exitImpl: (code) => { exitCode = code; },
+    });
+    proxy.start();
+    // The floor-interact probe's exact shape: write the whole session, then
+    // end stdin immediately. Before the drain fix this produced zero bytes.
+    stdin.end([
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "health", arguments: {} } }),
+    ].join("\n") + "\n");
+
+    await waitFor(() => exitCode !== null, 5000);
+    const ids = (await messages()).map((message) => message.id).sort((left, right) => left - right);
+    assert.deepEqual(ids, [1, 2, 3, 4]);
+    assert.equal(exitCode, 0);
+    assert.equal(diagnostics(), "");
+  });
+});
+
+test("fails loudly instead of hanging when the upstream outlives stdin close", async () => {
+  let exitCode = null;
+  const stdin = new PassThrough();
+  const { proxy, messages, diagnostics } = makeProxy({
+    url: "http://127.0.0.1:1933/mcp",
+    stdin,
+    closeSettleMs: 60,
+    configOverrides: { timeoutMs: 5000 },
+    exitImpl: (code) => { exitCode = code; },
+    fetchImpl: (_url, { signal } = {}) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          const err = new Error("This operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }),
+  });
+  proxy.start();
+  stdin.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+
+  await waitFor(() => exitCode !== null, 3000);
+  assert.equal(exitCode, 1);
+  assert.match(diagnostics(), /stdin-close-timeout: 1 request\(s\) still in flight after 60ms/);
+  assert.deepEqual(await messages(), []);
+});
+
+test("names an explicit connect timeout instead of waiting forever", async () => {
+  const { proxy, messages, diagnostics } = makeProxy({
+    url: "http://127.0.0.1:1933/mcp",
+    connectTimeoutMs: 40,
+    fetchImpl: (_url, { signal } = {}) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          const err = new Error("This operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }),
+  });
+  await proxy.handleMessage({ jsonrpc: "2.0", id: 9, method: "initialize", params: {} });
+  const [response] = await messages();
+  assert.equal(response.error.code, -32004);
+  assert.match(response.error.message, /connect timed out after 40ms/);
+  assert.equal(response.error.data.connectTimeoutMs, 40);
+  assert.match(diagnostics(), /connect-timeout: 40ms to http:\/\/127\.0\.0\.1:1933\/mcp/);
 });

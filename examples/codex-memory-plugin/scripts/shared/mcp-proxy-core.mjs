@@ -15,6 +15,20 @@ const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const SESSION_HISTORY_TOOL = "session_history";
 const DELETE_TIMEOUT_MS = 2000;
 const MAX_CONCURRENT_REQUESTS = 16;
+// A dead loopback port refuses instantly, but a dropped SYN or a silently
+// stalled upstream never answers at all. Both budgets are explicit so a
+// harness probe sees a named JSON-RPC error instead of a silent exit.
+const CONNECT_TIMEOUT_MS = 5000;
+const STDIN_CLOSE_SETTLE_MS = 5000;
+
+class ConnectTimeoutError extends Error {
+  constructor(timeoutMs, mcpUrl) {
+    super(`connect timed out after ${timeoutMs}ms to ${mcpUrl}`);
+    this.name = "ConnectTimeoutError";
+    this.timeoutMs = timeoutMs;
+    this.mcpUrl = mcpUrl;
+  }
+}
 
 class HttpStatusError extends Error {
   constructor(status, statusText, bodyText, messages = []) {
@@ -149,6 +163,15 @@ export function createOpenVikingMcpProxy({
   // (params) => the OV session id of the host session making this tools/call,
   // or "" when the harness cannot tell; fills `session_history`'s `session`.
   defaultHistorySession = null,
+  // Diagnostics never travel on stdout; they name the failure a client that
+  // gave up waiting would otherwise never see.
+  stderr = process.stderr,
+  // `process.exit` in production; tests observe the code without leaving.
+  exitImpl = (code) => process.exit(code),
+  connectTimeoutMs = CONNECT_TIMEOUT_MS,
+  // A client may write its request batch and close stdin in the same tick.
+  // Responses still in flight get this long to reach stdout before the exit.
+  closeSettleMs = STDIN_CLOSE_SETTLE_MS,
 } = {}) {
   if (typeof fetchImpl !== "function") {
     throw new Error("global fetch is required; use Node.js 18 or newer");
@@ -172,7 +195,50 @@ export function createOpenVikingMcpProxy({
   let stdoutChain = Promise.resolve();
   let shuttingDown = false;
   let reinitCounter = 0;
+  let inFlight = 0;
+  let drainNotify = null;
+  let stderrDiagnostics = 0;
   const acquire = createSemaphore(MAX_CONCURRENT_REQUESTS);
+
+  function diagnose(stage, detail) {
+    if (stderrDiagnostics >= 100) return;
+    stderrDiagnostics += 1;
+    try {
+      stderr.write(`openviking-mcp: ${stage}: ${detail}\n`);
+    } catch { /* diagnostics must never affect protocol IO */ }
+  }
+
+  // One request per stdin line; closeAndExit drains these so a client that
+  // closes stdin right after writing still receives its responses.
+  function track(lineHandling) {
+    inFlight += 1;
+    const settle = () => {
+      inFlight -= 1;
+      if (inFlight === 0 && drainNotify) {
+        const notify = drainNotify;
+        drainNotify = null;
+        notify(true);
+      }
+    };
+    return lineHandling.then(settle, (err) => {
+      settle();
+      logError("request_failed", err);
+    });
+  }
+
+  function drainInFlight(budgetMs) {
+    if (inFlight === 0) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        drainNotify = null;
+        resolve(false);
+      }, budgetMs);
+      drainNotify = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+    });
+  }
 
   function log(stage, data) {
     try {
@@ -306,6 +372,14 @@ export function createOpenVikingMcpProxy({
 
   function mapError(message, err) {
     const id = messageId(message);
+    if (err instanceof ConnectTimeoutError) {
+      return errorResponse(
+        id,
+        -32004,
+        `OpenViking MCP connect timed out after ${err.timeoutMs}ms (${err.mcpUrl}). The server is not accepting connections; check the configured URL and that the OpenViking server is running.`,
+        { connectTimeoutMs: err.timeoutMs, mcpUrl: err.mcpUrl, cause: err.name },
+      );
+    }
     if (err instanceof HttpStatusError) {
       if (err.status === 401 || err.status === 403) {
         return errorResponse(
@@ -332,6 +406,7 @@ export function createOpenVikingMcpProxy({
     }
     const msg = err instanceof Error ? err.message : String(err);
     if (err && err.name === "AbortError") {
+      diagnose("read-timeout", `${proxyConfig.timeoutMs}ms from ${proxyConfig.mcpUrl}`);
       // Client-side timeout, not an outage: the server may be healthy and
       // still computing (rerank-inclusive find/search can legitimately take
       // longer than the default budget). Keep -32001 for genuine
@@ -354,7 +429,20 @@ export function createOpenVikingMcpProxy({
   async function postToMcp(message, { includeSession = true, timeoutMs = proxyConfig.timeoutMs } = {}) {
     const release = await acquire();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const connectBudget = Math.max(1, Math.min(connectTimeoutMs, timeoutMs));
+    let phase = "connect";
+    const connectTimer = setTimeout(() => {
+      // Only a connect budget shorter than the read budget can be told apart;
+      // when they are equal the abort is the client's read timeout.
+      if (phase !== "connect" || connectBudget >= timeoutMs) return;
+      phase = "connect-timeout";
+      controller.abort();
+    }, connectBudget);
+    const readTimer = setTimeout(() => {
+      if (phase === "connect-timeout" || phase === "read-timeout") return;
+      phase = "read-timeout";
+      controller.abort();
+    }, timeoutMs);
     try {
       const res = await fetchImpl(proxyConfig.mcpUrl, {
         method: "POST",
@@ -362,6 +450,8 @@ export function createOpenVikingMcpProxy({
         body: JSON.stringify(message),
         signal: controller.signal,
       });
+      phase = "read";
+      clearTimeout(connectTimer);
       const text = await res.text();
       const messages = parseHttpBody(res.headers.get("content-type"), text);
       const nextSessionId = res.headers.get("mcp-session-id");
@@ -374,8 +464,15 @@ export function createOpenVikingMcpProxy({
         throw new HttpStatusError(res.status, res.statusText, text, messages);
       }
       return { status: res.status, messages };
+    } catch (err) {
+      if (phase === "connect-timeout") {
+        diagnose("connect-timeout", `${connectBudget}ms to ${proxyConfig.mcpUrl}`);
+        throw new ConnectTimeoutError(connectBudget, proxyConfig.mcpUrl);
+      }
+      throw err;
     } finally {
-      clearTimeout(timer);
+      clearTimeout(connectTimer);
+      clearTimeout(readTimer);
       release();
     }
   }
@@ -519,9 +616,17 @@ export function createOpenVikingMcpProxy({
   }
 
   async function closeAndExit(code = 0) {
+    // stdin EOF can arrive in the same tick as the last request line; draining
+    // first is what makes a write-then-close client receive its responses.
+    const drained = await drainInFlight(closeSettleMs);
+    let exitCode = code;
+    if (!drained) {
+      diagnose("stdin-close-timeout", `${inFlight} request(s) still in flight after ${closeSettleMs}ms against ${proxyConfig.mcpUrl}`);
+      exitCode = exitCode === 0 ? 1 : exitCode;
+    }
     await deleteSession();
     await stdoutChain;
-    process.exit(code);
+    exitImpl(exitCode);
   }
 
   async function closeSession() {
@@ -538,7 +643,7 @@ export function createOpenVikingMcpProxy({
     });
     const rl = createInterface({ input: stdin, crlfDelay: Infinity, terminal: false });
     rl.on("line", (line) => {
-      void handleLine(line);
+      void track(handleLine(line));
     });
     rl.on("close", () => {
       void closeAndExit(0);
