@@ -16,6 +16,8 @@
     "client.mjs",
     "config.mjs",
     "capture.mjs",
+    "mcp-events.mjs",
+    "ov-sdk.mjs",
     "lifecycle.mjs",
     "mcp.mjs",
     "mcp-env.mjs",

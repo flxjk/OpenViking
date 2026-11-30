@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0
 import datetime
 import json
+import math
 import os
 import random
+import re
 import shutil
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from itertools import zip_longest
 from typing import Any, Dict, Iterator, List, Optional
@@ -728,6 +731,19 @@ class LocalCollection(ICollection):
             index_name, dense_vector, limit, offset, filters, None, output_fields
         )
 
+    @staticmethod
+    def _bm25_tokenize(text: str) -> List[str]:
+        if not text:
+            return []
+        lowered = text.lower()
+        tokens: List[str] = []
+        for raw in re.findall(r"[a-z0-9_./:-]+|[^\W\d_]+", lowered, flags=re.UNICODE):
+            tokens.append(raw)
+            sub_parts = [p for p in re.split(r"[_./:-]+", raw) if p and p != raw]
+            if sub_parts:
+                tokens.extend(sub_parts)
+        return tokens
+
     def search_by_keywords(
         self,
         index_name: str,
@@ -743,24 +759,157 @@ class LocalCollection(ICollection):
         bm25_b: Optional[float] = None,
         advance: Optional[Dict[str, Any]] = None,
     ) -> SearchResult:
-        """Local backend does not generate vectors from keywords.
+        """Execute deterministic local Okapi BM25 keyword search with exact-identifier boost."""
+        search_result = SearchResult()
+        if not self.store_mgr:
+            raise RuntimeError("Store manager is not initialized")
 
-        Args:
-            index_name: Name of the index to search
-            keywords: List of keywords (optional)
-            query: Query string (optional)
-            limit: Number of results to return
-            offset: Number of results to skip
-            filters: Filter conditions
-            output_fields: List of fields to return
+        query_parts: List[str] = []
+        if query and isinstance(query, str) and query.strip():
+            query_parts.append(query.strip())
+        if keywords:
+            for kw in keywords:
+                if isinstance(kw, str) and kw.strip():
+                    query_parts.append(kw.strip())
+        combined_query = " ".join(query_parts).strip()
+        if not combined_query:
+            return search_result
 
-        Returns:
-            SearchResult: Search results
-        """
-        raise NotImplementedError(
-            "LocalCollection.search_by_keywords no longer performs automatic vectorization; "
-            "call search_by_vector with caller-provided vectors"
+        query_tokens = list(dict.fromkeys(self._bm25_tokenize(combined_query)))
+        if not query_tokens:
+            return search_result
+
+        k1 = float(bm25_k1) if bm25_k1 is not None else 1.2
+        b = float(bm25_b) if bm25_b is not None else 0.75
+        default_fields = ("content", "abstract", "overview", "uri", "name", "description")
+        if fields:
+            search_fields = tuple(dict.fromkeys([*fields, *default_fields]))
+        else:
+            search_fields = default_fields
+        post_limit = None
+        if isinstance(advance, dict) and isinstance(advance.get("post_process_input_limit"), int):
+            post_limit = max(int(advance["post_process_input_limit"]), limit + offset)
+
+        candidates: List[tuple[int, Dict[str, Any]]] = []
+        if filters:
+            index = self.indexes.get(index_name)
+            if not index:
+                return search_result
+            scan_cap = max(post_limit or 0, limit + offset, 50_000)
+            # Local native index returns empty labels when dense_vector=[] unless wrapped in a scalar sorter.
+            sorter_field = "updated_at" if "updated_at" in self.meta.fields_dict else None
+            if sorter_field is not None:
+                sorter_dsl = {
+                    "sorter": {
+                        "op": "sort",
+                        "field": sorter_field,
+                        "order": "desc",
+                        "topk": scan_cap,
+                    },
+                    "filter": filters,
+                }
+                label_list, _ = index.search([], scan_cap, sorter_dsl, [], [])
+            else:
+                label_list, _ = index.search([], scan_cap, filters, [], [])
+            if not label_list:
+                return search_result
+            payloads = self.store_mgr.fetch_cands_fields(label_list)
+            for label, raw_fields in zip(label_list, payloads, strict=False):
+                if raw_fields is None:
+                    continue
+                try:
+                    parsed = json.loads(raw_fields) if isinstance(raw_fields, str) else raw_fields
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    candidates.append((label, parsed))
+        else:
+            for label, raw_fields in self.store_mgr.iter_all_cands_fields():
+                if raw_fields is None:
+                    continue
+                try:
+                    parsed = json.loads(raw_fields) if isinstance(raw_fields, str) else raw_fields
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    candidates.append((label, parsed))
+
+        if not candidates:
+            return search_result
+
+        exact_needle = combined_query.lower()
+        doc_tfs: List[tuple[int, Dict[str, Any], Counter[str], int, bool]] = []
+        df: Counter[str] = Counter()
+        total_len = 0
+        for label, field_map in candidates:
+            parts: List[str] = []
+            for fname in search_fields:
+                val = field_map.get(fname)
+                if isinstance(val, str) and val:
+                    parts.append(val)
+                elif isinstance(val, list):
+                    parts.extend(str(item) for item in val if item is not None)
+            if not parts:
+                continue
+            joined = "\n".join(parts)
+            tokens = self._bm25_tokenize(joined)
+            if not tokens:
+                continue
+            tf = Counter(tokens)
+            doc_len = len(tokens)
+            total_len += doc_len
+            has_exact = exact_needle in joined.lower()
+            matched_terms = [t for t in query_tokens if t in tf]
+            if not matched_terms and not has_exact:
+                continue
+            for t in matched_terms:
+                df[t] += 1
+            doc_tfs.append((label, field_map, tf, doc_len, has_exact))
+
+        if not doc_tfs:
+            return search_result
+
+        n_docs = max(len(candidates), len(doc_tfs), 1)
+        avgdl = max(total_len / max(len(doc_tfs), 1), 1.0)
+        scored: List[tuple[float, Any, Dict[str, Any]]] = []
+        pk_field = self.meta.primary_key
+        projected_fields = (
+            list(self.meta.fields_dict.keys()) if not output_fields else list(output_fields)
         )
+
+        for label, field_map, tf, doc_len, has_exact in doc_tfs:
+            score = 0.0
+            for term in query_tokens:
+                freq = tf.get(term, 0)
+                if freq <= 0:
+                    continue
+                term_df = df.get(term, 0)
+                idf = math.log(1.0 + (n_docs - term_df + 0.5) / (term_df + 0.5))
+                denom = freq + k1 * (1.0 - b + b * (doc_len / avgdl))
+                score += idf * ((freq * (k1 + 1.0)) / denom)
+            if has_exact:
+                score += 2.0
+            if score <= 0.0:
+                continue
+            item_id = field_map.get(pk_field, label) if pk_field else label
+            if output_fields is None:
+                out_map = dict(field_map)
+            else:
+                out_map = {k: field_map[k] for k in projected_fields if k in field_map}
+            scored.append((score, item_id, out_map))
+
+        scored.sort(key=lambda row: (-row[0], str(row[1])))
+        page = scored[offset : offset + limit] if limit > 0 else []
+        search_result.data = [
+            SearchItemResult(
+                id=item_id,
+                fields=out_map,
+                score=float(score),
+                origin_score=float(score),
+            )
+            for score, item_id, out_map in page
+        ]
+        return search_result
 
     def search_by_scalar(
         self,

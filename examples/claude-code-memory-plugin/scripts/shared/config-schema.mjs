@@ -152,6 +152,18 @@ export const KNOBS = [
   // dsh is the only reader. Its Experience usage records need the completed
   // tool results, so it captures them by default.
   { name: "captureToolResults", type: "bool", default: false, harness: { dsh: true }, env: "OPENVIKING_CAPTURE_TOOL_RESULTS", capability: "capture" },
+  // dsh is the only reader. MCP tool traffic is what its agents actually spend
+  // their turns on, so it is on by default there — without it extraction sees
+  // the conversation and not what the conversation did.
+  { name: "captureMcpEvents", type: "bool", default: false, harness: { dsh: true }, env: "OPENVIKING_CAPTURE_MCP_EVENTS", capability: "capture" },
+  // Off everywhere: tool arguments are where credentials ride. Turned on, they are
+  // redacted and bounded before they leave the process (see mcp-events.mjs).
+  { name: "captureMcpEventArguments", type: "bool", default: false, env: "OPENVIKING_CAPTURE_MCP_EVENT_ARGUMENTS", capability: "capture" },
+  // `http` keeps today's transport. `sdk` sends the session write path through the
+  // official TypeScript SDK, named by `sdkPath` or OPENVIKING_SDK_PATH; a missing SDK
+  // falls back to `http` for that client instead of failing the turn.
+  { name: "sdkTransport", type: "string", default: "http", env: "OPENVIKING_SDK_TRANSPORT", aliases: ["sdk_transport"], capability: "capture" },
+  { name: "sdkPath", type: "string", default: "", env: "OPENVIKING_SDK_PATH", aliases: ["sdk_path"], capability: "capture" },
   { name: "captureFilters", type: "list", default: [], env: "OPENVIKING_CAPTURE_FILTERS", capability: "capture" },
   // 0 means "derive from timeoutMs": a write gets a longer budget than a read.
   { name: "captureTimeoutMs", type: "int", default: 0, min: 0, max: 600000, env: "OPENVIKING_CAPTURE_TIMEOUT_MS", capability: "capture" },

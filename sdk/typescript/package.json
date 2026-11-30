@@ -2,7 +2,7 @@
   "name": "@openviking/sdk",
   "version": "1.0.0",
   "description": "Effect 4.1 TypeScript SDK for OpenViking — full API coverage, typed errors, streaming, retries and a self-improving retrieval loop",
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/volcengine/OpenViking.git",

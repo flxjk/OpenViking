@@ -3,6 +3,7 @@ import {
   extractTextFromPayload,
   shapeCapturePayload,
 } from "./shared/capture-utils.mjs";
+import { captureMcpEvent } from "./mcp-events.mjs";
 
 export const OPENVIKING_PLUGIN_SOURCE = "openviking-memory";
 export const OPENVIKING_PLUGIN_KIND = `plugin:${OPENVIKING_PLUGIN_SOURCE}`;
@@ -40,6 +41,10 @@ function isSyntheticUserMessage(message) {
 
 export function captureEvent(event, config, toolNames = new Map()) {
   if (!event || typeof event !== "object") return null;
+  // MCP traffic is the agent's actual work, and it is reported before the message
+  // paths below: a call distils as nothing if only the conversation is captured.
+  const mcp = captureMcpEvent(event, config, toolNames);
+  if (mcp) return mcp;
   if (event.type === "tool/call") {
     if (config.captureToolResults === true) {
       toolNames.set(String(event.data.callId), event.data.name);

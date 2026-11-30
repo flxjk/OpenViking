@@ -257,8 +257,11 @@ class _GrepMixin:
             str(getattr(backend, "collection_name", getattr(backend, "_collection_name", ""))),
             str(getattr(backend, "index_name", getattr(backend, "_index_name", ""))),
         )
-        if supported_modes is not None and getattr(backend, "_mode", None) not in supported_modes:
+        mode = getattr(backend, "_mode", None)
+        if supported_modes is not None and mode not in supported_modes:
             return False
+        if mode == "local":
+            return True
         cached = self._fulltext_available.get(cache_key)
         if cached is not None:
             supported, expires_at = cached

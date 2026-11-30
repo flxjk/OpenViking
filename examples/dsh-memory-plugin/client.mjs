@@ -1,5 +1,15 @@
 import { createOvHttp } from "./shared/ov-http.mjs";
+import { createSdkSessionTransport } from "./ov-sdk.mjs";
 
+/**
+ * The bundle's OpenViking client.
+ *
+ * The session write path (health, ensure, append, commit) prefers the official
+ * TypeScript SDK when `sdkTransport` is `sdk`; everything this file keeps on raw paths
+ * — profile, search, skills — always uses the shared HTTP layer described in
+ * `shared/ov-http.mjs`. A missing or unloadable SDK falls back to HTTP rather than
+ * failing a turn, and the fallback is chosen once per client.
+ */
 export class OpenVikingClient {
   constructor(config) {
     this.config = config;
@@ -8,15 +18,27 @@ export class OpenVikingClient {
       defaultTimeoutMs: config.requestTimeoutMs,
       resolveActorPeerId: () => this.config.peerId,
     });
+    this.sessionTransport = null;
+  }
+
+  async sessions() {
+    if (this.config.sdkTransport !== "sdk") return null;
+    if (!this.sessionTransport) {
+      this.sessionTransport = createSdkSessionTransport(this.config).catch(() => null);
+    }
+    return this.sessionTransport;
   }
 
   async healthResult() {
-    const response = await this.fetchJSON("/health", {}, { timeoutMs: 5000 });
+    const sdk = await this.sessions();
+    const response = sdk ? await sdk.healthResult() : await this.fetchJSON("/health", {}, { timeoutMs: 5000 });
     this.connected = response.ok;
     return response;
   }
 
   async ensureSessionResult(sessionId, actorPeerId) {
+    const sdk = await this.sessions();
+    if (sdk) return sdk.ensureSessionResult(sessionId, actorPeerId);
     const response = await this.fetchJSON("/api/v1/sessions", {
       method: "POST",
       body: JSON.stringify({ session_id: sessionId }),
@@ -25,6 +47,8 @@ export class OpenVikingClient {
   }
 
   async getSession(sessionId, actorPeerId) {
+    const sdk = await this.sessions();
+    if (sdk) return sdk.getSession(sessionId, actorPeerId);
     const response = await this.fetchJSON(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
       {},
@@ -34,6 +58,8 @@ export class OpenVikingClient {
   }
 
   async addMessage(sessionId, payload, actorPeerId) {
+    const sdk = await this.sessions();
+    if (sdk) return sdk.addMessage(sessionId, payload, actorPeerId);
     return this.fetchJSON(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`,
       {
@@ -45,6 +71,8 @@ export class OpenVikingClient {
   }
 
   async commitSession(sessionId, actorPeerId, options = {}) {
+    const sdk = await this.sessions();
+    if (sdk) return sdk.commitSession(sessionId, actorPeerId, options);
     return this.fetchJSON(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/commit`,
       {
