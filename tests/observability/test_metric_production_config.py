@@ -1,5 +1,6 @@
 """Legacy reporting settings load without activating an external sender."""
 
+import asyncio
 import json
 
 import pytest
@@ -26,6 +27,7 @@ def reporting_ov_conf(tmp_path, monkeypatch):
             "username": "kafka-user",
             "password": "literal-${OV_REPORTING_TEST_FRAGMENT}",
         },
+        "file_log": {"path": str(tmp_path / "private" / "logs" / "metric.log")},
         "telemetry": {
             "enabled": True,
             "queue_capacity": 32,

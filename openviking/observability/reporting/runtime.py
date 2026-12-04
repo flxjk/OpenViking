@@ -16,8 +16,10 @@ _NAMES = {
     "embedding.call": "embedding_call",
 }
 _FIELDS = frozenset(
-    "task_id source_task_ids task_type mode uri old_uri skill_uri operation change_type is_dir is_new_file scope output_role visibility_scope owner_user_id context_type level memory_type memory_group template_id peer_id source_type usage_purpose cost_bearer status created_at updated_at model_name provider prompt_tokens completion_tokens error_code".split()
+    "task_id source_task_ids task_type mode uri old_uri skill_uri operation change_type registration_source is_dir is_new_file scope output_role visibility_scope owner_user_id context_type level memory_type memory_group template_id peer_id source_type usage_purpose cost_bearer status created_at updated_at model_name provider prompt_tokens completion_tokens error_code role first_contributor_user_id".split()
 )
+
+_REGISTRY_EVENTS = {"space_change", "membership_change"}
 
 
 def is_reporting_enabled():
@@ -26,10 +28,11 @@ def is_reporting_enabled():
 
 def make_subscriber(reporter, config):
     deployment = config.get("telemetry", {}).get("deployment", {})
+    collection_version = deployment.get("collection_version")
 
     def subscriber(event):
         name = _NAMES.get(event.event_name, event.event_name)
-        if name not in {
+        if name not in _REGISTRY_EVENTS and name not in {
             "http_request",
             "vlm_call",
             "embedding_call",
@@ -37,6 +40,7 @@ def make_subscriber(reporter, config):
             "task_terminal",
             "file_mutation",
             "skill_mutation",
+            "file_index_move",
             "public_asset_attribution",
         }:
             return
@@ -54,6 +58,12 @@ def make_subscriber(reporter, config):
             ov_user_id=event.user_id,
             request_id=event.request_id,
         )
+        if (
+            name in {"file_mutation", "skill_mutation", "file_index_move"}
+            and isinstance(collection_version, str)
+            and collection_version
+        ):
+            payload["collection_version"] = collection_version
         if name == "http_request":
             payload.update(
                 http_method=source.get("method"),
@@ -81,7 +91,7 @@ def make_subscriber(reporter, config):
             payload["timestamp"] = int(source.get("updated_at") or payload["timestamp"])
         elif name == "file_mutation" and source.get("operation") == "compile_commit":
             payload["timestamp"] = int(source.get("updated_at") or payload["timestamp"])
-        if name in {"vlm_call", "embedding_call"}:
+        if name in {"vlm_call", "embedding_call", "understanding_call"}:
             source_type = payload.get("source_type")
             if not isinstance(source_type, str) or not source_type.strip():
                 payload["source_type"] = (
@@ -89,6 +99,9 @@ def make_subscriber(reporter, config):
                     or get_dashboard_token_source_type(source.get("task_type"))
                     or "unknown"
                 )
+            payload["usage_purpose"] = _usage_purpose(name, payload)
+            payload["call_count"] = 1
+        if name in {"vlm_call", "embedding_call"}:
             # An unclassified billing owner stays unknown, rather than silently charged to OV.
             mappings = config.get("telemetry", {}).get("model_cost_bearers", [])
             matching = [

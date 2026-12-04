@@ -1,4 +1,5 @@
-import type { RefObject } from 'react';
+/* eslint-disable @typescript-eslint/consistent-type-assertions, @typescript-eslint/naming-convention, @typescript-eslint/no-empty-function, curly */
+import type { MutableRefObject } from 'react';
 import type {
   OpenVikingAnalyticsEventMap,
   OpenVikingAnalyticsEventName,
