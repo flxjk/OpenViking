@@ -328,6 +328,28 @@ class SkillProcessor:
 
             async def enqueue_package() -> None:
                 nonlocal lease
+                if (
+                    source_metadata
+                    and source_metadata.get("source") == "rhex-context-catalog"
+                    and source_metadata.get("processing_mode") == "vectors_only"
+                ):
+                    from openviking.storage.abstract_overview import write_abstract_overview
+                    from openviking.storage.ovpack.operations import _enqueue_direct_vectorization
+
+                    # Preserve the native Skill L0/L1 format using the privacy-processed definition.
+                    # Direct vectorization enqueues work under the current identity and task without
+                    # handing its package lease to a generative worker.
+                    await write_abstract_overview(
+                        viking_fs=viking_fs,
+                        dir_uri=skill_dir_uri,
+                        abstract=self._build_skill_abstract(skill_dict),
+                        overview=skill_dict.get("content", ""),
+                        ctx=ctx,
+                        lock=lease,
+                    )
+                    await _enqueue_direct_vectorization(viking_fs, skill_dir_uri, ctx)
+                    result["processing_mode"] = "vectors_only"
+                    return
                 await self._enqueue_skill_package(
                     skill_dir_uri,
                     viking_fs,

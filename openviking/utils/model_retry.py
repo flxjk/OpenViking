@@ -26,6 +26,37 @@ _max_retries_override: ContextVar[int | None] = ContextVar(
     "model_max_retries_override",
     default=None,
 )
+_terminal_loopback_response: ContextVar[tuple[int, str] | None] = ContextVar(
+    "terminal_loopback_model_response", default=None
+)
+
+
+@asynccontextmanager
+async def terminal_loopback_response(status_code: int, code: str) -> AsyncIterator[None]:
+    """Return one completed local provider admission to the owning operation."""
+    token = _terminal_loopback_response.set((status_code, code))
+    try:
+        yield
+    finally:
+        _terminal_loopback_response.reset(token)
+
+
+def has_terminal_loopback_response(error: Exception) -> bool:
+    from urllib.parse import urlsplit
+    expected = _terminal_loopback_response.get()
+    model_error = model_error_from_exception(error)
+    if expected is None or model_error is None or (model_error.status_code, model_error.code) != expected:
+        return False
+    cause: BaseException | None = error
+    for _ in range(12):
+        if cause is None:
+            break
+        url = getattr(getattr(cause, "request", None), "url", None)
+        if url is not None:
+            endpoint = urlsplit(str(url))
+            return endpoint.scheme in ("http", "https") and endpoint.hostname in ("127.0.0.1", "localhost", "::1")
+        cause = cause.__cause__ or cause.__context__
+    return False
 
 
 @asynccontextmanager
@@ -465,6 +496,8 @@ def _retry_limit(
 ) -> int:
     model_error = model_error_from_exception(error)
     if model_error is not None:
+        if has_terminal_loopback_response(error):
+            return 0
         if model_error.kind in {
             ModelErrorKind.TRANSIENT_SERVICE_ERROR,
             ModelErrorKind.TRANSIENT_NETWORK_ERROR,

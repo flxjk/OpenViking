@@ -38,6 +38,7 @@ from openviking.service.task_domain import TaskPatch
 from openviking.service.task_tracker import TaskRecord, TaskStatus, get_task_tracker
 from openviking.service.task_work_index import bind_task_context, detach_task_context
 from openviking.session.memory.utils.memory_fields import strip_memory_fields_trailer
+from openviking.utils.model_retry import has_terminal_loopback_response, terminal_loopback_response
 from openviking.utils.time_utils import get_current_timestamp, parse_iso_datetime
 from openviking.utils.token_estimation import estimate_text_tokens
 from openviking_cli.exceptions import (
@@ -1709,7 +1710,17 @@ class RuleService:
         material = "\n".join((instruction, source_text))
         current_prompt = prompt
         for attempt in range(MAX_COMPILE_REPAIR_ATTEMPTS + 1):
-            response = await compiler.get_completion_async(prompt=current_prompt, thinking=True)
+            async with terminal_loopback_response(503, "queue-saturated"):
+                try:
+                    response = await compiler.get_completion_async(prompt=current_prompt, thinking=True)
+                except Exception as exc:
+                    if has_terminal_loopback_response(exc):
+                        raise UnavailableError(
+                            "rule compiler",
+                            "LOCAL_GENERATION_DEVICE_BUSY: the loopback provider exhausted its compute "
+                            "admission window (503 queue-saturated). Retry after compute becomes available.",
+                        ) from exc
+                    raise
             try:
                 parsed = parse_json_from_response(response)
                 if parsed is None:
